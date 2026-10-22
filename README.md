@@ -43,7 +43,7 @@ docker compose ps
 
 ## 本地运行
 
-需要 Go 1.26、Node.js 22 和 pnpm 11。在两个终端分别运行：
+需要 Go 1.27.2、Node.js 24 和 pnpm 11，前端使用 TypeScript 7。在两个终端分别运行：
 
 ```bash
 THOUGHTGLEAN_OWNER_TOKEN='替换为至少32个字符的随机密钥' go run ./cmd/thoughtglean
