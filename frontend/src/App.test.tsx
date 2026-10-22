@@ -91,9 +91,89 @@ describe("core note interactions", () => {
     await userEvent.type(screen.getByRole("searchbox"), "外面的攻略");
     expect(screen.queryByRole("button", { name: /外面的攻略/ })).not.toBeInTheDocument();
     expect(screen.getByText("没有匹配的记录")).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "全部记录" }));
-    await userEvent.type(screen.getByRole("searchbox"), "外面的攻略");
+    await userEvent.click(screen.getByRole("button", { name: "搜全部" }));
+    expect(screen.getByRole("searchbox")).toHaveValue("外面的攻略");
+    expect(screen.getByRole("searchbox")).toHaveFocus();
+    expect(window.location.pathname).toBe("/all");
     expect(screen.getByText("外面的攻略", { selector: ".note-row-title mark" })).toBeInTheDocument();
+  });
+
+  it.each(["/", "/starred", "/spaces", "/notes/current", "/trash"])("searches hidden and archived records globally from %s without including deleted records", async path => {
+    Object.defineProperty(navigator, "onLine", { configurable: true, value: false });
+    const hidden = await createTopic("收起的空间");
+    const archived = await createTopic("归档的空间");
+    await saveTopic({ ...hidden, hiddenFromDaily: true });
+    await saveTopic({ ...archived, archivedAt: now() });
+    const hiddenNote = noteFixture("hidden", "攻略收起", now());
+    const archivedNote = noteFixture("archived", "攻略归档", now());
+    await db.notes.bulkPut([hiddenNote, archivedNote, noteFixture("current", "当前记录", now()), noteFixture("deleted", "攻略删除", now(), { deletedAt: now() })]);
+    await saveTopicMembership(hidden, hiddenNote);
+    await saveTopicMembership(archived, archivedNote);
+    history.replaceState(null, "", path);
+    render(<App />);
+    const search = await screen.findByRole("searchbox");
+    fireEvent.change(search, { target: { value: "攻略" } });
+    await userEvent.click(screen.getByRole("button", { name: "搜全部" }));
+    expect(window.location.pathname).toBe("/all");
+    expect(search).toHaveValue("攻略");
+    expect(search).toHaveFocus();
+    expect(await screen.findByText((_, element) => element?.textContent === hiddenNote.title, { selector: ".note-row-title" })).toBeInTheDocument();
+    expect(screen.getByText((_, element) => element?.textContent === archivedNote.title, { selector: ".note-row-title" })).toBeInTheDocument();
+    expect(screen.queryByText((_, element) => element?.textContent === "攻略删除", { selector: ".note-row-title" })).not.toBeInTheDocument();
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(window.location.pathname).toMatch(/^\/notes\/(hidden|archived)$/);
+  });
+
+  it.each(["metaKey", "ctrlKey"])("searches all with %s+Enter before opening a selected result and ignores composition", async modifier => {
+    Object.defineProperty(navigator, "onLine", { configurable: true, value: false });
+    await db.notes.bulkPut([
+      noteFixture("starred-match", "查找星标", now(), { starred: true }),
+      noteFixture("unstarred-match", "查找普通记录", now()),
+    ]);
+    history.replaceState(null, "", "/starred");
+    render(<App />);
+    const search = await screen.findByRole("searchbox");
+    await userEvent.type(search, "查找");
+    await waitFor(() => expect(document.querySelector(".keyboard-selected")).toHaveAttribute("data-note-id", "starred-match"));
+    fireEvent.keyDown(search, { key: "Enter", [modifier]: true, isComposing: true });
+    expect(window.location.pathname).toBe("/starred");
+    fireEvent.keyDown(search, { key: "Enter", [modifier]: true, keyCode: 229 });
+    expect(window.location.pathname).toBe("/starred");
+    fireEvent.keyDown(search, { key: "Enter", [modifier]: true });
+    expect(window.location.pathname).toBe("/all");
+    expect(search).toHaveValue("查找");
+    expect(search).toHaveFocus();
+    expect(screen.getByText((_, element) => element?.textContent === "查找普通记录", { selector: ".note-row-title" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "搜全部" })).toHaveAttribute("aria-keyshortcuts", "Meta+Enter Control+Enter");
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(window.location.pathname).toMatch(/^\/notes\/(starred-match|unstarred-match)$/);
+    await userEvent.click(screen.getByRole("button", { name: "日常" }));
+    search.focus();
+    fireEvent.keyDown(search, { key: "Enter", [modifier]: true });
+    expect(window.location.pathname).toBe("/all");
+    expect(search).toHaveValue("");
+  });
+
+  it("clears content and time filters when searching all records, including with an empty query", async () => {
+    Object.defineProperty(navigator, "onLine", { configurable: true, value: false });
+    await db.notes.put(noteFixture("old-text", "很久以前的记录", "2020-01-01T00:00:00Z"));
+    history.replaceState(null, "", "/all");
+    render(<App />);
+    await userEvent.click(await screen.findByRole("button", { name: "筛选" }));
+    await userEvent.click(screen.getByRole("button", { name: "图片" }));
+    await userEvent.click(screen.getByRole("button", { name: "今天" }));
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "很久" } });
+    expect(screen.getByText("没有匹配的记录")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "搜全部" }));
+    expect(await screen.findByText((_, element) => element?.textContent === "很久以前的记录", { selector: ".note-row-title" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "全部" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "不限时间" })).toHaveAttribute("aria-pressed", "true");
+    await userEvent.click(screen.getByRole("button", { name: "日常" }));
+    await userEvent.click(screen.getByRole("button", { name: "搜全部" }));
+    expect(window.location.pathname).toBe("/all");
+    expect(screen.getByRole("searchbox")).toHaveValue("");
+    expect(screen.getByRole("searchbox")).toHaveFocus();
+    expect(await screen.findByText("很久以前的记录", { selector: ".note-row-title" })).toBeInTheDocument();
   });
 
   it("bulk joins records and keeps hidden or archived contents available globally", async () => {
