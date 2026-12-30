@@ -561,7 +561,7 @@ describe("core note interactions", () => {
       ]);
       render(<App />);
       const card = (await screen.findByText("带图的卡片", { selector: ".note-row-title" })).closest("article")!;
-      expect(within(card).getByAltText("封面图")).toHaveAttribute("src", "blob:thumb-preview");
+      expect(await within(card).findByAltText("封面图")).toHaveAttribute("src", "blob:thumb-preview");
       expect(within(card).getByText("+1")).toBeInTheDocument();
 
       await userEvent.click(within(card).getByRole("button", { name: "复制内容" }));
