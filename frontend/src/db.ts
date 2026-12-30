@@ -224,7 +224,7 @@ export function fieldsFromQuickCapture(value: string) {
   return { title: value.trim().split(/\r?\n/, 1)[0].slice(0, 80) || "未命名记录", content: value };
 }
 
-export async function createNote(content: string, continuedFromId?: string, options: { kind?: NoteKind; derivedFromId?: string } = {}) {
+export async function createNote(content: string, continuedFromId?: string, options: { kind?: NoteKind; derivedFromId?: string; title?: string } = {}) {
   const kind = options.kind ?? "note";
   if (options.derivedFromId && kind !== "procedure") throw new Error("只有操作记录可以关联原始素材");
   if (options.derivedFromId) {
@@ -232,7 +232,8 @@ export async function createNote(content: string, continuedFromId?: string, opti
     if (!sourceMaterial || sourceMaterial.kind !== "material" || sourceMaterial.deletedAt) throw new Error("关联的原始素材不可用");
   }
   const timestamp = now();
-  const fields = fieldsFromQuickCapture(content);
+  const explicitTitle = options.title?.trim();
+  const fields = explicitTitle ? { title: explicitTitle.slice(0, 80), content } : fieldsFromQuickCapture(content);
   const note: Note = {
     id: newID(), syncId: newID(), title: fields.title,
     content: fields.content, kind, starred: false, continuedFromId, derivedFromId: options.derivedFromId, revision: 1, createdAt: timestamp, updatedAt: timestamp,
@@ -314,11 +315,11 @@ export async function saveTopicMembership(topic: Topic, note: Note, input: { pin
   return membership;
 }
 
-export async function createSpaceNote(content: string, continuedFromId?: string, topicId?: string) {
+export async function createSpaceNote(content: string, continuedFromId?: string, topicId?: string, title?: string) {
   return db.transaction("rw", [db.notes, db.topics, db.topicMemberships, db.events], async () => {
     const topic = topicId ? await db.topics.get(topicId) : undefined;
     if (topicId && (!topic || topic.deletedAt || topic.archivedAt)) throw new Error("空间不可用，请先恢复空间或将草稿改存到日常");
-    const note = await createNote(content, continuedFromId);
+    const note = await createNote(content, continuedFromId, { title });
     if (topic) await saveTopicMembership(topic, note);
     return note;
   });

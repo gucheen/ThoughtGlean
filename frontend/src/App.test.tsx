@@ -496,7 +496,7 @@ describe("core note interactions", () => {
     expect(within(relations).queryByRole("button", { name: /相邻记录/ })).not.toBeInTheDocument();
   });
 
-  it("grows the capture textarea until its scroll limit", async () => {
+  it("expands on focus and grows the capture textarea until its scroll limit", async () => {
     const originalScrollHeight = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "scrollHeight");
     Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", {
       configurable: true,
@@ -505,7 +505,11 @@ describe("core note interactions", () => {
 
     try {
       render(<App />);
+      const collapsedEditor = await screen.findByPlaceholderText("写下想法…");
+      expect(collapsedEditor.closest("form")).toHaveClass("is-collapsed");
+      fireEvent.focus(collapsedEditor);
       const editor = await screen.findByPlaceholderText("写下想法…");
+      expect(editor.closest("form")).toHaveClass("is-expanded");
       await waitFor(() => expect(editor).toHaveStyle({ height: "120px", overflowY: "hidden" }));
 
       fireEvent.change(editor, { target: { value: `# 长标题\n${"较长的正文".repeat(30)}` } });
@@ -514,6 +518,63 @@ describe("core note interactions", () => {
     } finally {
       if (originalScrollHeight) Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", originalScrollHeight);
       else Reflect.deleteProperty(HTMLTextAreaElement.prototype, "scrollHeight");
+    }
+  });
+
+  it("supports optional title input, modal expansion, and collapses after saving", async () => {
+    Object.defineProperty(navigator, "onLine", { configurable: true, value: false });
+    render(<App />);
+    const collapsed = await screen.findByRole("textbox", { name: "随手记" });
+    expect(collapsed.closest("form")).toHaveClass("is-collapsed");
+    expect(screen.queryByRole("textbox", { name: "标题（可选）" })).not.toBeInTheDocument();
+
+    fireEvent.focus(collapsed);
+    const titleInput = await screen.findByRole("textbox", { name: "标题（可选）" });
+    fireEvent.change(titleInput, { target: { value: "不用井号的标题" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "随手记" }), { target: { value: "第一段正文内容" } });
+
+    await userEvent.click(screen.getByRole("button", { name: "放大编辑" }));
+    const modal = await screen.findByRole("dialog", { name: "写新记录" });
+    expect(within(modal).getByRole("textbox", { name: "标题（可选）" })).toHaveValue("不用井号的标题");
+    expect(within(modal).getByRole("textbox", { name: "随手记" })).toHaveValue("第一段正文内容");
+
+    await userEvent.click(within(modal).getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "写新记录" })).not.toBeInTheDocument());
+    expect(await screen.findByText("不用井号的标题", { selector: ".note-row-title" })).toBeInTheDocument();
+    const saved = (await db.notes.toArray())[0];
+    expect(saved).toMatchObject({ title: "不用井号的标题", content: "第一段正文内容" });
+    expect(screen.getByRole("textbox", { name: "随手记" }).closest("form")).toHaveClass("is-collapsed");
+  });
+
+  it("shows image thumbnails with count badge and quick card actions on the homepage", async () => {
+    Object.defineProperty(navigator, "onLine", { configurable: true, value: false });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const createURL = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:thumb-preview");
+    const revokeURL = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+    try {
+      const note = noteFixture("card-note", "带图的卡片", now(), { content: "这是卡片正文" });
+      await db.notes.put(note);
+      await db.attachments.bulkPut([
+        { id: "img-1", syncId: "sync-img-1", noteId: note.id, originalName: "first.png", altText: "封面图", mimeType: "image/png", byteSize: 3, createdAt: "2026-01-01T00:00:01Z", blob: new Blob(["png"], { type: "image/png" }) },
+        { id: "img-2", syncId: "sync-img-2", noteId: note.id, originalName: "second.png", mimeType: "image/png", byteSize: 3, createdAt: "2026-01-01T00:00:02Z", blob: new Blob(["png"], { type: "image/png" }) },
+      ]);
+      render(<App />);
+      const card = (await screen.findByText("带图的卡片", { selector: ".note-row-title" })).closest("article")!;
+      expect(within(card).getByAltText("封面图")).toHaveAttribute("src", "blob:thumb-preview");
+      expect(within(card).getByText("+1")).toBeInTheDocument();
+
+      await userEvent.click(within(card).getByRole("button", { name: "复制内容" }));
+      expect(writeText).toHaveBeenCalledWith("这是卡片正文");
+
+      await userEvent.click(within(card).getByRole("button", { name: "移到回收站" }));
+      await waitFor(async () => expect((await db.notes.get(note.id))?.deletedAt).toBeTruthy());
+      expect(screen.queryByText("带图的卡片", { selector: ".note-row-title" })).not.toBeInTheDocument();
+      await userEvent.click(await screen.findByRole("button", { name: "撤销" }));
+      expect(await screen.findByText("带图的卡片", { selector: ".note-row-title" })).toBeInTheDocument();
+    } finally {
+      createURL.mockRestore();
+      revokeURL.mockRestore();
     }
   });
 

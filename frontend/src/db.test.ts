@@ -42,9 +42,14 @@ describe("local persistence", () => {
   it("saves a quick note and its sync event atomically", async () => {
     const note = await createNote("# 标题\n\n正文");
     expect(await db.notes.get(note.id)).toMatchObject({ title: "标题", content: "正文" });
+    const titled = await createNote("纯正文内容", undefined, { title: "独立标题" });
+    expect(await db.notes.get(titled.id)).toMatchObject({ title: "独立标题", content: "纯正文内容" });
     const events = await db.events.toArray();
-    expect(events).toHaveLength(1);
-    expect(events[0].payload).toMatchObject({ kind: "note.upsert", note: { id: note.id } });
+    expect(events).toHaveLength(2);
+    expect(events.map(event => event.payload)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "note.upsert", note: expect.objectContaining({ id: note.id }) }),
+      expect.objectContaining({ kind: "note.upsert", note: expect.objectContaining({ id: titled.id }) }),
+    ]));
   });
 
   it("restores a persisted home draft", async () => {
