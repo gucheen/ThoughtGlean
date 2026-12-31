@@ -158,10 +158,8 @@ func RestoreDrill(ctx context.Context, archivePath string) (Report, error) {
 		return Report{}, err
 	}
 	if !equalJSON(snapshot.Notes, verification.Notes) || !equalJSON(snapshot.Revisions, verification.Revisions) ||
-		!equalJSON(snapshot.Sources, verification.Sources) || !equalJSON(snapshot.MaterialLinks, verification.MaterialLinks) ||
-		!equalJSON(snapshot.Verifications, verification.Verifications) || !equalJSON(snapshot.Topics, verification.Topics) ||
-		!equalJSON(snapshot.TopicMemberships, verification.TopicMemberships) || !equalJSON(snapshot.Attachments, verification.Attachments) ||
-		!equalJSON(snapshot.Requests, verification.Requests) {
+		!equalJSON(snapshot.Sources, verification.Sources) || !equalJSON(snapshot.Topics, verification.Topics) ||
+		!equalJSON(snapshot.TopicMemberships, verification.TopicMemberships) || !equalJSON(snapshot.Attachments, verification.Attachments) {
 		return Report{}, errors.New("restored data does not match backup")
 	}
 	report := reportFor(snapshot)

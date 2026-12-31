@@ -1,7 +1,9 @@
 /thoughtglean
 data/
+backups/
 node_modules/
 .pnpm-store/
-/internal/webui/assets/
+/internal/webui/assets/*
+!/internal/webui/assets/.keep
 .DS_Store
 .env

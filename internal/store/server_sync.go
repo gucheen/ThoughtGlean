@@ -9,50 +9,15 @@ import (
 )
 
 // ApplyRemoteNote merges a client note into the server's authoritative copy.
-func (s *Store) ApplyRemoteNote(ctx context.Context, incoming Note) (Note, error) {
-	return s.ApplyRemoteNoteWithRelations(ctx, incoming, "", "")
-}
-
-func (s *Store) ApplyRemoteNoteWithParent(ctx context.Context, incoming Note, parentSyncID string) (Note, error) {
-	return s.ApplyRemoteNoteWithRelations(ctx, incoming, parentSyncID, "")
-}
-
-func (s *Store) ApplyRemoteNoteWithRelations(ctx context.Context, incoming Note, parentSyncID, derivedFromSyncID string) (Note, error) {
+func (s *Store) ApplyRemoteNote(ctx context.Context, incoming Note, parentSyncID string) (Note, error) {
 	if !validSyncID(incoming.SyncID) || incoming.Content == "" {
 		return Note{}, invalidInput("invalid synced note")
-	}
-	incoming.Kind = normalizedNoteKind(incoming.Kind)
-	if !validNoteKind(incoming.Kind) {
-		return Note{}, invalidInput("unknown note kind")
-	}
-	if derivedFromSyncID != "" && incoming.Kind != "procedure" {
-		return Note{}, invalidInput("only procedure notes can reference source material")
-	}
-	if derivedFromSyncID == incoming.SyncID {
-		return Note{}, invalidInput("note cannot derive from itself")
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Note{}, err
 	}
 	defer tx.Rollback()
-	var derived any
-	if derivedFromSyncID != "" {
-		var id, kind string
-		if err := tx.QueryRowContext(ctx, `SELECT id, kind FROM notes WHERE sync_id = ?`, derivedFromSyncID).Scan(&id, &kind); err != nil {
-			if err == sql.ErrNoRows {
-				return Note{}, invalidInput("source material does not exist")
-			}
-			return Note{}, err
-		}
-		if kind != "material" {
-			return Note{}, invalidInput("derived note must reference source material")
-		}
-		incoming.DerivedFromID = &id
-		derived = id
-	} else {
-		incoming.DerivedFromID = nil
-	}
 
 	var localID string
 	err = tx.QueryRowContext(ctx, `SELECT id FROM notes WHERE sync_id = ?`, incoming.SyncID).Scan(&localID)
@@ -60,24 +25,6 @@ func (s *Store) ApplyRemoteNoteWithRelations(ctx context.Context, incoming Note,
 		local, getErr := getNote(ctx, tx, localID)
 		if getErr != nil {
 			return Note{}, getErr
-		}
-		if local.Kind == "material" && incoming.Kind != "material" {
-			var derivedCount int
-			if err := tx.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM notes WHERE derived_from_id = ?) + (SELECT COUNT(*) FROM note_material_links WHERE material_id = ?)`, localID, localID).Scan(&derivedCount); err != nil {
-				return Note{}, err
-			}
-			if derivedCount > 0 {
-				return Note{}, invalidInput("source material is referenced by procedure notes")
-			}
-		}
-		if incoming.Kind != "procedure" {
-			var sourceCount int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM note_material_links WHERE note_id = ?`, localID).Scan(&sourceCount); err != nil {
-				return Note{}, err
-			}
-			if sourceCount > 0 {
-				return Note{}, invalidInput("only procedure notes can reference source material")
-			}
 		}
 		if !syncedNoteDiffers(incoming, local) {
 			return local, tx.Commit()
@@ -95,11 +42,13 @@ func (s *Store) ApplyRemoteNoteWithRelations(ctx context.Context, incoming Note,
 			}
 			return conflict, nil
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE notes SET title=?, content=?, search_text=?, kind=?, starred=?, derived_from_id=?, revision=?, updated_at=?, deleted_at=? WHERE id=?`, incoming.Title, incoming.Content, normalizeSearch(incoming.Title+"\n"+incoming.Content), incoming.Kind, incoming.Starred, derived, incoming.Revision, incoming.UpdatedAt, incoming.DeletedAt, localID)
+		_, err = tx.ExecContext(ctx, `UPDATE notes SET title=?, content=?, starred=?, revision=?, updated_at=?, deleted_at=? WHERE id=?`,
+			incoming.Title, incoming.Content, incoming.Starred, incoming.Revision, incoming.UpdatedAt, incoming.DeletedAt, localID)
 		if err != nil {
 			return Note{}, err
 		}
 		incoming.ID = localID
+		incoming.ContinuedFromID = local.ContinuedFromID
 	} else if err == sql.ErrNoRows {
 		var parent any
 		var parentID *string
@@ -114,7 +63,8 @@ func (s *Store) ApplyRemoteNoteWithRelations(ctx context.Context, incoming Note,
 		if idErr != nil {
 			return Note{}, idErr
 		}
-		_, insertErr := tx.ExecContext(ctx, `INSERT INTO notes (id,sync_id,title,content,search_text,kind,starred,continued_from_id,derived_from_id,revision,created_at,updated_at,deleted_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, newID, incoming.SyncID, incoming.Title, incoming.Content, normalizeSearch(incoming.Title+"\n"+incoming.Content), incoming.Kind, incoming.Starred, parent, derived, incoming.Revision, incoming.CreatedAt, incoming.UpdatedAt, incoming.DeletedAt)
+		_, insertErr := tx.ExecContext(ctx, `INSERT INTO notes (id,sync_id,title,content,starred,continued_from_id,revision,created_at,updated_at,deleted_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+			newID, incoming.SyncID, incoming.Title, incoming.Content, incoming.Starred, parent, incoming.Revision, incoming.CreatedAt, incoming.UpdatedAt, incoming.DeletedAt)
 		if insertErr != nil {
 			return Note{}, insertErr
 		}
@@ -133,7 +83,7 @@ func (s *Store) ApplyRemoteNoteWithRelations(ctx context.Context, incoming Note,
 }
 
 func syncedNoteDiffers(incoming, local Note) bool {
-	return incoming.Title != local.Title || incoming.Content != local.Content || normalizedNoteKind(incoming.Kind) != normalizedNoteKind(local.Kind) || incoming.Starred != local.Starred || !sameStringPointer(incoming.DerivedFromID, local.DerivedFromID) || !sameStringPointer(incoming.DeletedAt, local.DeletedAt)
+	return incoming.Title != local.Title || incoming.Content != local.Content || incoming.Starred != local.Starred || !sameStringPointer(incoming.DeletedAt, local.DeletedAt)
 }
 
 func insertSyncConflict(ctx context.Context, tx *sql.Tx, incoming Note, localID string) (Note, error) {
@@ -149,11 +99,12 @@ func insertSyncConflict(ctx context.Context, tx *sql.Tx, incoming Note, localID 
 	if incoming.Title == "" {
 		conflictTitle = "同步冲突记录"
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO notes (id,sync_id,title,content,search_text,kind,starred,continued_from_id,derived_from_id,revision,created_at,updated_at,deleted_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, conflictID, conflictSyncID, conflictTitle, incoming.Content, normalizeSearch(conflictTitle+"\n"+incoming.Content), incoming.Kind, incoming.Starred, localID, incoming.DerivedFromID, 1, incoming.CreatedAt, incoming.UpdatedAt, incoming.DeletedAt)
+	_, err := tx.ExecContext(ctx, `INSERT INTO notes (id,sync_id,title,content,starred,continued_from_id,revision,created_at,updated_at,deleted_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		conflictID, conflictSyncID, conflictTitle, incoming.Content, incoming.Starred, localID, 1, incoming.CreatedAt, incoming.UpdatedAt, incoming.DeletedAt)
 	if err != nil {
 		return Note{}, err
 	}
-	conflict := Note{ID: conflictID, SyncID: conflictSyncID, Title: conflictTitle, Content: incoming.Content, Kind: incoming.Kind, Starred: incoming.Starred, ContinuedFromID: &localID, DerivedFromID: incoming.DerivedFromID, Revision: 1, CreatedAt: incoming.CreatedAt, UpdatedAt: incoming.UpdatedAt, DeletedAt: incoming.DeletedAt}
+	conflict := Note{ID: conflictID, SyncID: conflictSyncID, Title: conflictTitle, Content: incoming.Content, Starred: incoming.Starred, ContinuedFromID: &localID, Revision: 1, CreatedAt: incoming.CreatedAt, UpdatedAt: incoming.UpdatedAt, DeletedAt: incoming.DeletedAt}
 	if err := insertRevision(ctx, tx, conflict); err != nil {
 		return Note{}, err
 	}
@@ -162,13 +113,9 @@ func insertSyncConflict(ctx context.Context, tx *sql.Tx, incoming Note, localID 
 
 func conflictIdentifier(kind string, incoming Note) string {
 	deletedAt := ""
-	derivedFromID := ""
 	if incoming.DeletedAt != nil {
 		deletedAt = *incoming.DeletedAt
 	}
-	if incoming.DerivedFromID != nil {
-		derivedFromID = *incoming.DerivedFromID
-	}
-	digest := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%s\x00%s\x00%s\x00%t\x00%s\x00%s", kind, incoming.SyncID, incoming.Revision, incoming.Title, incoming.Content, incoming.Kind, incoming.Starred, derivedFromID, deletedAt)))
+	digest := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%s\x00%s\x00%t\x00%s", kind, incoming.SyncID, incoming.Revision, incoming.Title, incoming.Content, incoming.Starred, deletedAt)))
 	return base64.RawURLEncoding.EncodeToString(digest[:16])
 }

@@ -22,8 +22,8 @@ beforeEach(async () => {
   history.replaceState(null, "", "/");
   localStorage.clear();
   await db.open();
-  await db.transaction("rw", [db.notes, db.sources, db.materialLinks, db.verifications, db.topics, db.topicMemberships, db.attachments, db.events, db.metadata], async () => {
-    await Promise.all([db.notes.clear(), db.sources.clear(), db.materialLinks.clear(), db.verifications.clear(), db.topics.clear(), db.topicMemberships.clear(), db.attachments.clear(), db.events.clear(), db.metadata.clear()]);
+  await db.transaction("rw", [db.notes, db.sources, db.topics, db.topicMemberships, db.attachments, db.events, db.metadata], async () => {
+    await Promise.all([db.notes.clear(), db.sources.clear(), db.topics.clear(), db.topicMemberships.clear(), db.attachments.clear(), db.events.clear(), db.metadata.clear()]);
   });
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const path = typeof input === "string" ? input : input.toString();
@@ -344,7 +344,7 @@ describe("core note interactions", () => {
 
   it("saves shared text as an ordinary note with its URL, without touching existing notes", async () => {
     Object.defineProperty(navigator, "onLine", { configurable: true, value: false });
-    const existing = noteFixture("existing", "已有操作", now(), { kind: "procedure" });
+    const existing = noteFixture("existing", "已有记录", now());
     await db.notes.put(existing);
     await writeLibraryMetadata("share.pending.v1", [{ id: "share", title: "随手分享", text: "今天看到的一段话", url: "https://example.com/source", createdAt: now() }]);
     render(<App />);
@@ -352,56 +352,14 @@ describe("core note interactions", () => {
     await userEvent.click(await screen.findByRole("button", { name: "保存记录" }));
     await waitFor(async () => expect(await db.notes.count()).toBe(2));
     const note = (await db.notes.toArray()).find(item => item.id !== existing.id)!;
-    expect(note).toMatchObject({ kind: "note", title: "随手分享", content: "今天看到的一段话\n\nhttps://example.com/source" });
+    expect(note).toMatchObject({ title: "随手分享", content: "今天看到的一段话\n\nhttps://example.com/source" });
     expect(await db.notes.get(existing.id)).toEqual(existing);
-    expect(await db.materialLinks.count()).toBe(0);
-    expect(await db.verifications.count()).toBe(0);
     expect((await db.metadata.get("share.pending.v1"))?.value).toEqual([]);
     expect(await screen.findByRole("heading", { name: "随手分享" })).toBeInTheDocument();
   });
 
-
-  it("finds old materials through search, all records, and the trash", async () => {
-    Object.defineProperty(navigator, "onLine", { configurable: true, value: false });
-    const material = noteFixture("material", "旧对话素材", now(), { kind: "material" });
-    const deleted = noteFixture("deleted-material", "已删除素材", now(), { kind: "material", deletedAt: now() });
-    await db.notes.bulkPut([material, deleted]);
-    render(<App />);
-    const search = await screen.findByRole("searchbox");
-    expect(screen.queryByText(material.title)).not.toBeInTheDocument();
-    await userEvent.type(search, "旧对话");
-    expect(await screen.findByRole("button", { name: /旧对话素材/ })).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "全部记录" }));
-    expect(await screen.findByText(material.title)).toBeInTheDocument();
-    expect(search).toHaveValue("");
-    await userEvent.click(screen.getByRole("button", { name: "设置" }));
-    await userEvent.click(screen.getByRole("button", { name: "回收站" }));
-    expect(await screen.findByText(deleted.title)).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "恢复" }));
-    await waitFor(async () => expect((await db.notes.get(deleted.id))?.deletedAt).toBeUndefined());
-  });
-
-
-  it("preserves old verification history behind a disclosure without maintenance actions", async () => {
-    Object.defineProperty(navigator, "onLine", { configurable: true, value: false });
-    const note = noteFixture("procedure", "旧操作", now(), { kind: "procedure", revision: 2 });
-    await db.notes.put(note);
-    const verification = { id: "verification", syncId: "sync-verification", noteId: note.id, noteRevision: 1, verifiedAt: now(), environment: "Ubuntu 24.04", result: "success" as const, comment: "服务正常" };
-    await db.verifications.put(verification);
-    history.replaceState(null, "", `/notes/${note.id}`);
-    render(<App />);
-    const disclosure = await screen.findByText("以往的使用记录");
-    expect(disclosure.closest("details")).not.toHaveAttribute("open");
-    expect(screen.queryByRole("button", { name: "记录一次使用" })).not.toBeInTheDocument();
-    await userEvent.click(disclosure);
-    expect(screen.getByText("Ubuntu 24.04")).toBeVisible();
-    expect(screen.getByText("正文更新后待重新验证")).toBeVisible();
-    expect(await db.verifications.get(verification.id)).toEqual(verification);
-  });
-
-
   it("keeps capture first and starts new notes outside search and star filters", async () => {
-    await db.notes.put(noteFixture("old", "旧操作", now(), { kind: "procedure" }));
+    await db.notes.put(noteFixture("old", "已有记录", now()));
     render(<App />);
     await screen.findByRole("textbox", { name: "随手记" });
     expect(screen.queryByRole("button", { name: "主题" })).not.toBeInTheDocument();
@@ -418,11 +376,10 @@ describe("core note interactions", () => {
     expect(await screen.findByText("只记一句话", { selector: ".note-row-title" })).toBeInTheDocument();
   });
 
-
   it("shows and copies a matching command directly from search results", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
-    await db.notes.put(noteFixture("command", "查看 Docker 磁盘占用", now(), { kind: "procedure", content: "```bash\ndocker system df -v\n```" }));
+    await db.notes.put(noteFixture("command", "查看 Docker 磁盘占用", now(), { content: "```bash\ndocker system df -v\n```" }));
     render(<App />);
 
     await userEvent.type(await screen.findByRole("searchbox"), "docker system df");

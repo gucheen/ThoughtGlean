@@ -1,8 +1,10 @@
 .git
 data
+backups
 thoughtglean
 node_modules
 .pnpm-store
 .DS_Store
 .env
-internal/webui/assets/dist
+internal/webui/assets/*
+!internal/webui/assets/.keep

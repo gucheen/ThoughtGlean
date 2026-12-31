@@ -6,7 +6,6 @@ export type PendingShare = {
   text: string;
   url: string;
   createdAt: string;
-  materialNoteId?: string;
 };
 
 export function sharedNoteText(item: PendingShare) {

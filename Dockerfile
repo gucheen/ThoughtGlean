@@ -24,10 +24,11 @@ RUN go mod download
 
 COPY cmd ./cmd
 COPY internal ./internal
+COPY --from=web-build /src/internal/webui/assets ./internal/webui/assets
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${THOUGHTGLEAN_VERSION}" -o /out/thoughtglean ./cmd/thoughtglean
 
 
-FROM debian:bookworm-slim AS server
+FROM debian:bookworm-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl gosu \
@@ -51,14 +52,3 @@ HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=5 \
   CMD curl --fail --silent http://127.0.0.1:8080/api/health >/dev/null || exit 1
 
 ENTRYPOINT ["/app/server-entrypoint.sh"]
-
-
-FROM nginx:1.27-alpine AS web
-
-COPY docker/nginx.conf /etc/nginx/nginx.conf
-COPY --from=web-build /src/internal/webui/assets /usr/share/nginx/html
-
-EXPOSE 8080
-
-HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=5 \
-  CMD wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1

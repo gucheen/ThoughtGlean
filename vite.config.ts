@@ -12,6 +12,9 @@ export default defineConfig(({ mode }) => {
       transformIndexHtml(html) {
         return html.replace("</head>", `    <meta name="thoughtglean-build" content="${buildID}" />\n  </head>`);
       },
+      generateBundle() {
+        this.emitFile({ type: "asset", fileName: ".keep", source: "" });
+      },
     },
   ],
   root: "frontend",

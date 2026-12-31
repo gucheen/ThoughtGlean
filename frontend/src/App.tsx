@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type KeyboardEvent, type RefObject } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
-import { createSpaceNote, createNote, db, deleteAttachment, deleteLibraryMetadata, exportBackup, markdownExport, migrateLegacyLibrary, newID, now, queue, queueLibrarySnapshot, readLibraryMetadata, restoreBackup, saveAttachment, saveNote, saveTopicMembership, updateAttachmentAlt, writeLibraryMetadata, type Attachment, type Note, type NoteMaterialLink, type NoteVerification, type Topic, type TopicMembership } from "./db";
+import { createSpaceNote, createNote, db, deleteAttachment, deleteLibraryMetadata, exportBackup, markdownExport, migrateLegacyLibrary, newID, now, queue, queueLibrarySnapshot, readLibraryMetadata, restoreBackup, saveAttachment, saveNote, saveTopicMembership, updateAttachmentAlt, writeLibraryMetadata, type Attachment, type Note, type Topic, type TopicMembership } from "./db";
 import { authStatus, login, loginWithOIDC, logout, serverInfo, ServerSync } from "./sync";
 import { clearSharedItems, readSharedItems, type SharedItem } from "./share";
 import { ShareReview, sharedNoteText, type PendingShare } from "./ShareReview";
@@ -101,8 +101,6 @@ export function App() {
   const pendingSyncCount = useLiveQuery(() => db.events.count(), [], 0);
   const allAttachments = useLiveQuery(() => db.attachments.toArray(), [], []);
   const allSources = useLiveQuery(() => db.sources.toArray(), [], []);
-  const allMaterialLinks = useLiveQuery(() => db.materialLinks.toArray(), [], []);
-  const allVerifications = useLiveQuery(() => db.verifications.toArray(), [], []);
   const allTopics = useLiveQuery(() => db.topics.toArray(), [], []);
   const allTopicMemberships = useLiveQuery(() => db.topicMemberships.toArray(), [], []);
   const attachments = useLiveQuery(async () => selectedID ? db.attachments.where("noteId").equals(selectedID).toArray() : [], [selectedID], []);
@@ -221,11 +219,6 @@ export function App() {
   }, [allAttachments]);
   const sourceByNote = new Map(allSources.map(item => [item.noteId, item]));
   const noteByID = new Map(notes.map(note => [note.id, note]));
-  const materialIDsByNote = new Map<string, Set<string>>();
-  for (const link of allMaterialLinks) materialIDsByNote.set(link.noteId, new Set([...(materialIDsByNote.get(link.noteId) ?? []), link.materialId]));
-  for (const note of notes) if (note.derivedFromId) materialIDsByNote.set(note.id, new Set([...(materialIDsByNote.get(note.id) ?? []), note.derivedFromId]));
-  const verificationsByNote = new Map<string, NoteVerification[]>();
-  for (const verification of allVerifications) verificationsByNote.set(verification.noteId, [...(verificationsByNote.get(verification.noteId) ?? []), verification]);
   const topics = allTopics.filter(topic => !topic.deletedAt).sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id));
   const selectedTopic = topics.find(topic => topic.id === topicID);
   const activeTopicMemberships = allTopicMemberships.filter(membership => !membership.deletedAt && notes.some(note => note.id === membership.noteId && !note.deletedAt));
@@ -237,17 +230,14 @@ export function App() {
   const terms = searchTerms(query);
   const conflictNotes = notes.filter(note => !note.deletedAt && isConflict(note));
   const visible = notes.filter(note => {
-    const kind = note.kind ?? "note";
     if (view === "trash" ? !note.deletedAt : note.deletedAt) return false;
     if (view === "starred" && !note.starred) return false;
     if (view === "recent" && hiddenNoteIDs.has(note.id)) return false;
-    if (kind === "material" && view === "recent" && !terms.length) return false;
     if (searchFilter === "images" && !attachmentNoteIDs.has(note.id)) return false;
     if (searchFilter === "conflicts" && !isConflict(note)) return false;
     if (!matchesTimeFilter(note.createdAt, timeFilter)) return false;
     const source = sourceByNote.get(note.id);
-    const materialTitles = [...(materialIDsByNote.get(note.id) ?? [])].map(id => noteByID.get(id)?.title);
-    const haystack = normalizeForSearch([note.title, note.content, source?.title, source?.url, ...materialTitles, ...(attachmentNamesByNote.get(note.id) ?? [])].filter(Boolean).join("\n"));
+    const haystack = normalizeForSearch([note.title, note.content, source?.title, source?.url, ...(attachmentNamesByNote.get(note.id) ?? [])].filter(Boolean).join("\n"));
     return terms.every(term => haystack.includes(term));
   }).sort((left, right) => terms.length ? searchScore(right, terms, sourceByNote.get(right.id), attachmentNamesByNote.get(right.id)) - searchScore(left, terms, sourceByNote.get(left.id), attachmentNamesByNote.get(left.id)) || right.updatedAt.localeCompare(left.updatedAt) : right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id));
   const searchHints = new Map(visible.map(note => [note.id, searchMatchHint(terms, sourceByNote.get(note.id), attachmentNamesByNote.get(note.id))]).filter((item): item is [string, string] => Boolean(item[1])));
@@ -516,7 +506,7 @@ export function App() {
       else if (event.key === "Escape") { event.preventDefault(); if (query) setQuery(""); else searchInput.current?.blur(); }
     }} aria-label="搜索记录或空间" aria-describedby="search-help" title={`搜索范围：${searchScope}（/ 聚焦）`} type="search" placeholder={selectedTopic ? `搜索「${selectedTopic.name}」内的记录…` : view === "topics" ? "查找空间…" : view === "recent" ? "搜索日常记录…" : view === "all" ? "搜索全部记录…" : "找找以前记过的…"} /><span id="search-help" className="search-help">{keyboardSelectedID ? <><kbd>↑↓</kbd> 选择 <kbd>↵</kbd> 打开</> : <><kbd>/</kbd> 搜索</>}</span><button className="search-all" aria-label="搜全部" aria-keyshortcuts="Meta+Enter Control+Enter" title={`搜索全部记录，包括收起和归档空间的内容，不含回收站（${searchAllShortcut}）`} onClick={searchAll}>搜全部<kbd className="search-all-shortcut" aria-hidden="true">{searchAllShortcut}</kbd></button></div><button className="button button-primary top-new" aria-label="新记录" aria-keyshortcuts="n" title="新记录（N）" onClick={() => { setQuery(""); setSearchFilter("all"); setTimeFilter("any"); setCaptureExpanded(true); if (selectedTopic && !selectedTopic.archivedAt) showTopic(selectedTopic.id); else showView("recent"); requestAnimationFrame(() => captureInput.current?.focus()); }}><span aria-hidden="true">＋</span><span className="button-label">新记录</span></button></div></header>
     <div className="workspace"><aside className="sidebar"><nav className="primary-nav">{([ ["recent", "日常"], ["starred", "星标"], ["all", "全部记录"], ["topics", "空间"] ] as [View, string][]).map(([key, label]) => <button key={key} className={`nav-item ${view === key && (key !== "topics" || !topicID) ? "active" : ""}`} aria-current={view === key && (key !== "topics" || !topicID) ? "page" : undefined} onClick={() => showView(key)}>{label}</button>)}</nav><nav className="topic-nav-section" aria-label="常用空间">{topics.filter(topic => !topic.archivedAt).map(topic => <button key={topic.id} className={`nav-item ${topicID === topic.id ? "active" : ""}`} onClick={() => showTopic(topic.id)}><span>{topic.name}</span></button>)}</nav>{pendingShares.length > 0 && <button className="nav-item share-review-nav" onClick={() => setShareReviewOpen(true)}>收到的分享</button>}<button className="nav-item settings-nav" onClick={() => setSettingsOpen(true)}>设置</button><div className="storage-note"><span className="status-dot" /><span>{syncStatus}</span></div></aside>
-      <main className="main-content">{selected ? <Detail key={selected.id} note={selected} notes={notes} source={source} materialLinks={allMaterialLinks} verifications={verificationsByNote.get(selected.id) ?? []} topics={topics} topicMemberships={activeTopicMemberships.filter(item => item.noteId === selected.id)} attachments={attachments} editing={editing} setEditing={setEditing} onBack={() => view === "topics" ? showTopic(topicID) : showView(view)} onSelect={showNote} onOpenTopic={showTopic} onContinue={() => { setContinuedFromID(selected.id); setCaptureExpanded(true); if (!hasCaptureDraft) setDraftTopicID(selectedTopic?.id); setQuery(""); setSearchFilter("all"); setTimeFilter("any"); if (selectedTopic && !selectedTopic.archivedAt) showTopic(selectedTopic.id); else showView("recent"); requestAnimationFrame(() => captureInput.current?.focus()); }} saveSource={saveSource} update={update} remove={remove} restore={restore} addImages={addImages} /> : selectedID && loadedNotes ? <RouteNotFound onBack={() => view === "topics" ? showTopic(topicID) : showView(view, true)} /> : view === "topics" ? <SpacesView key={topicID ?? "overview"} topics={topics} selectedTopic={selectedTopic} requestedTopicID={topicID} notes={topicVisible} allNotes={notes} memberships={activeTopicMemberships} query={query} keyboardSelectedID={keyboardSelectedID} onOpenTopic={showTopic} onOpenNote={showNote} onChange={() => void syncNow()}>{!selectedTopic?.archivedAt && <QuickCapture {...captureProps} />}</SpacesView> : <Library view={view} notes={visible} attachmentsByNote={attachmentsByNote} query={query} searchHints={searchHints} keyboardSelectedID={keyboardSelectedID} searchFilter={searchFilter} setSearchFilter={setSearchFilter} timeFilter={timeFilter} setTimeFilter={setTimeFilter} conflictCount={conflictNotes.length} openFirstConflict={() => conflictNotes[0] && showNote(conflictNotes[0].id)} {...captureProps} update={update} remove={note => remove(note, true)} copyNote={copyNoteContent} restore={restore} />}</main></div>
+      <main className="main-content">{selected ? <Detail key={selected.id} note={selected} notes={notes} source={source} topics={topics} topicMemberships={activeTopicMemberships.filter(item => item.noteId === selected.id)} attachments={attachments} editing={editing} setEditing={setEditing} onBack={() => view === "topics" ? showTopic(topicID) : showView(view)} onSelect={showNote} onOpenTopic={showTopic} onContinue={() => { setContinuedFromID(selected.id); setCaptureExpanded(true); if (!hasCaptureDraft) setDraftTopicID(selectedTopic?.id); setQuery(""); setSearchFilter("all"); setTimeFilter("any"); if (selectedTopic && !selectedTopic.archivedAt) showTopic(selectedTopic.id); else showView("recent"); requestAnimationFrame(() => captureInput.current?.focus()); }} saveSource={saveSource} update={update} remove={remove} restore={restore} addImages={addImages} /> : selectedID && loadedNotes ? <RouteNotFound onBack={() => view === "topics" ? showTopic(topicID) : showView(view, true)} /> : view === "topics" ? <SpacesView key={topicID ?? "overview"} topics={topics} selectedTopic={selectedTopic} requestedTopicID={topicID} notes={topicVisible} allNotes={notes} memberships={activeTopicMemberships} query={query} keyboardSelectedID={keyboardSelectedID} onOpenTopic={showTopic} onOpenNote={showNote} onChange={() => void syncNow()}>{!selectedTopic?.archivedAt && <QuickCapture {...captureProps} />}</SpacesView> : <Library view={view} notes={visible} attachmentsByNote={attachmentsByNote} query={query} searchHints={searchHints} keyboardSelectedID={keyboardSelectedID} searchFilter={searchFilter} setSearchFilter={setSearchFilter} timeFilter={timeFilter} setTimeFilter={setTimeFilter} conflictCount={conflictNotes.length} openFirstConflict={() => conflictNotes[0] && showNote(conflictNotes[0].id)} {...captureProps} update={update} remove={note => remove(note, true)} copyNote={copyNoteContent} restore={restore} />}</main></div>
     {shareReviewOpen && pendingShares[0] && <ShareReview key={pendingShares[0].id} item={pendingShares[0]} onClose={() => setShareReviewOpen(false)} onDiscard={removePendingShare} onMoveToCapture={moveSharedToCapture} onSave={saveSharedNote} />}
     {settingsOpen && <div className="modal-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) setSettingsOpen(false); }}>
       <section className="dialog-card settings-dialog" role="dialog" aria-modal="true" aria-label="设置">
@@ -669,19 +659,6 @@ function HighlightedText({ text, query }: { text: string; query: string }) {
 
 function RouteNotFound({ onBack }: { onBack: () => void }) {
   return <section className="route-not-found"><p className="eyebrow">404</p><h1>这条记录不存在</h1><p className="muted">它可能已被其他设备永久移除，或者链接不完整。</p><button className="button button-primary" onClick={onBack}>返回记录列表</button></section>;
-}
-
-function latestVerificationForRevision(note: Note, verifications: NoteVerification[]) {
-  return verifications.filter(item => item.noteRevision === note.revision).sort((left, right) => right.verifiedAt.localeCompare(left.verifiedAt) || right.id.localeCompare(left.id))[0];
-}
-
-function verificationLabel(note: Note, verifications: NoteVerification[]) {
-  const current = latestVerificationForRevision(note, verifications);
-  if (current?.result === "success") return `已验证 · ${current.environment}`;
-  if (current?.result === "partial") return "最近使用部分成功";
-  if (current?.result === "failed") return "最近使用失败";
-  if (verifications.length) return "正文更新后待重新验证";
-  return "未实际验证";
 }
 
 function matchingCommand(content: string, query: string) {
@@ -946,7 +923,7 @@ function formatCardTime(value: string) {
   return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`;
 }
 
-function Detail({ note, notes, source, materialLinks, verifications, topics, topicMemberships, attachments, editing, setEditing, onBack, onSelect, onOpenTopic, onContinue, saveSource, update, remove, restore, addImages }: { note: Note; notes: Note[]; source?: { url: string; title: string }; materialLinks: NoteMaterialLink[]; verifications: NoteVerification[]; topics: Topic[]; topicMemberships: TopicMembership[]; attachments: Attachment[]; editing: boolean; setEditing: (value: boolean) => void; onBack: () => void; onSelect: (noteID: string) => void; onOpenTopic: (topicID?: string) => void; onContinue: () => void; saveSource: (url: string, title: string) => Promise<void>; update: (note: Note, patch: Partial<Note>) => Promise<void>; remove: (note: Note) => Promise<void>; restore: (note: Note) => Promise<void>; addImages: (files: FileList | File[]) => Promise<void> }) {
+function Detail({ note, notes, source, topics, topicMemberships, attachments, editing, setEditing, onBack, onSelect, onOpenTopic, onContinue, saveSource, update, remove, restore, addImages }: { note: Note; notes: Note[]; source?: { url: string; title: string }; topics: Topic[]; topicMemberships: TopicMembership[]; attachments: Attachment[]; editing: boolean; setEditing: (value: boolean) => void; onBack: () => void; onSelect: (noteID: string) => void; onOpenTopic: (topicID?: string) => void; onContinue: () => void; saveSource: (url: string, title: string) => Promise<void>; update: (note: Note, patch: Partial<Note>) => Promise<void>; remove: (note: Note) => Promise<void>; restore: (note: Note) => Promise<void>; addImages: (files: FileList | File[]) => Promise<void> }) {
   const [title, setTitle] = useState(note.title); const [content, setContent] = useState(note.content); const [lightbox, setLightbox] = useState<string>();
   const [editDraftLoaded, setEditDraftLoaded] = useState(false);
   const [hasEditDraft, setHasEditDraft] = useState(false);
@@ -1103,28 +1080,16 @@ function Detail({ note, notes, source, materialLinks, verifications, topics, top
       {editing ? <><div ref={editorTools} className="editor-action-dock" role="toolbar" aria-label="编辑操作"><button className="button button-secondary mobile-editor-tools-toggle" aria-expanded={mobileToolsOpen} aria-controls="editor-tools-menu" onMouseDown={event => event.preventDefault()} onClick={() => setMobileToolsOpen(value => !value)}>工具</button><div id="editor-tools-menu" className="editor-tools" data-mobile-open={mobileToolsOpen}><button className="button button-secondary" aria-pressed={sourceMode} onMouseDown={event => event.preventDefault()} onClick={() => { setMobileToolsOpen(false); setSourceMode(value => !value); editor.current?.focus(); }}>{sourceMode ? "返回实时预览" : "Markdown 源码"}</button><button className="button button-secondary" onMouseDown={event => event.preventDefault()} onClick={() => { setMobileToolsOpen(false); editor.current?.insertCode(); }}>插入代码片段</button><label className="button button-secondary">添加图片<input hidden type="file" accept="image/*" multiple onChange={event => { const files = event.target.files ? [...event.target.files] : []; event.target.value = ""; setMobileToolsOpen(false); if (files.length) void addImages(files); }} /></label><button className="button button-secondary" onClick={() => { setMobileToolsOpen(false); void editSource(); }}>关联来源</button></div></div><input ref={titleEditor} aria-label="记录标题" disabled={saveBusy} className="note-title-input" value={title} onChange={event => setTitle(event.target.value)} onKeyDown={editorKeyDown} enterKeyHint="next" placeholder="标题（可选）" /><MarkdownEditor ref={editor} value={content} onChange={setContent} sourceMode={sourceMode} disabled={saveBusy || !editDraftLoaded} initialSelection={initialSelection.current} initialViewport={initialViewport.current} onSave={() => void save()} onCancel={cancel} onPasteImages={files => void addImages(files)} /></> : conflictParent ? <section className="conflict-compare"><article><header><strong>当前版本</strong><time>{new Date(conflictParent.updatedAt).toLocaleString()}</time></header><h2>{conflictParent.title}</h2><div className="note-rendered"><MarkdownContent content={conflictParent.content} /></div></article><article><header><strong>另一设备版本</strong><time>{new Date(note.updatedAt).toLocaleString()}</time></header><h2>{note.title.replace(/^同步冲突：/, "")}</h2><div className="note-rendered"><MarkdownContent content={note.content} /></div></article></section> : <><h1 className="note-title">{note.title}</h1><div ref={reader} className="note-rendered" onCopy={copyReadingSelection}><MarkdownContent content={note.content} /></div></>}
       {source && <p className="note-source">来源：<a href={source.url} target="_blank" rel="noreferrer">{source.title || source.url}</a></p>}
       <section className="attachments">{attachments.map(item => <AttachmentPreview key={item.id} item={item} onOpen={() => setLightbox(item.id)} onEdit={editing ? async () => { const value = prompt("图片说明或替代文本（可选）", item.altText ?? ""); if (value !== null) await updateAttachmentAlt(item, value.trim().slice(0, 500)); } : undefined} onDelete={editing ? async () => { await deleteAttachment(item); } : undefined} />)}</section>
-      {!editing && verifications.length > 0 && <VerificationHistory note={note} verifications={verifications} />}
-    </article><NoteContext note={note} notes={notes} materialLinks={materialLinks} topics={topics} topicMemberships={topicMemberships} onSelect={onSelect} onOpenTopic={onOpenTopic} onContinue={onContinue} /></div>
+    </article><NoteContext note={note} notes={notes} topics={topics} topicMemberships={topicMemberships} onSelect={onSelect} onOpenTopic={onOpenTopic} onContinue={onContinue} /></div>
     {lightbox && <ImageLightbox items={attachments} selectedID={lightbox} onSelect={setLightbox} onClose={() => setLightbox(undefined)} />}
   </section>;
 }
 
-function VerificationHistory({ note, verifications }: { note: Note; verifications: NoteVerification[] }) {
-  const history = [...verifications].sort((left, right) => right.verifiedAt.localeCompare(left.verifiedAt));
-  return <details className="legacy-details"><summary>以往的使用记录</summary><p className="muted">{verificationLabel(note, verifications)}</p><div className="verification-history">{history.map(item => <article key={item.id}><span className={`verification-result ${item.result}`}><strong>{item.result === "success" ? "成功" : item.result === "partial" ? "部分成功" : "失败"}</strong><small>{item.noteRevision === note.revision ? "当前版本" : "较早版本"}</small></span><span><b>{item.environment}</b><time>{new Date(item.verifiedAt).toLocaleString()}</time>{item.comment && <p>{item.comment}</p>}</span></article>)}</div></details>;
-}
-
-function NoteContext({ note, notes, materialLinks, topics, topicMemberships, onSelect, onOpenTopic, onContinue }: { note: Note; notes: Note[]; materialLinks: NoteMaterialLink[]; topics: Topic[]; topicMemberships: TopicMembership[]; onSelect: (noteID: string) => void; onOpenTopic: (topicID?: string) => void; onContinue: () => void }) {
+function NoteContext({ note, notes, topics, topicMemberships, onSelect, onOpenTopic, onContinue }: { note: Note; notes: Note[]; topics: Topic[]; topicMemberships: TopicMembership[]; onSelect: (noteID: string) => void; onOpenTopic: (topicID?: string) => void; onContinue: () => void }) {
   const parentID = !isConflict(note) ? note.continuedFromId : undefined;
   const parent = parentID ? notes.find(item => item.id === parentID) : undefined;
   const continuations = notes.filter(item => item.continuedFromId === note.id && !item.deletedAt && !isConflict(item)).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
-  const sourceMaterialIDs = new Set(materialLinks.filter(link => link.noteId === note.id).map(link => link.materialId));
-  if (note.derivedFromId) sourceMaterialIDs.add(note.derivedFromId);
-  const sourceMaterials = [...sourceMaterialIDs].map(id => notes.find(item => item.id === id)).filter((item): item is Note => Boolean(item));
-  const derivedNoteIDs = new Set(materialLinks.filter(link => link.materialId === note.id).map(link => link.noteId));
-  for (const item of notes) if (item.derivedFromId === note.id) derivedNoteIDs.add(item.id);
-  const derivedNotes = [...derivedNoteIDs].map(id => notes.find(item => item.id === id)).filter((item): item is Note => Boolean(item && !item.deletedAt)).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
-  const timeline = notes.filter(item => ((!item.deletedAt && item.kind !== "material") || item.id === note.id)).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+  const timeline = notes.filter(item => !item.deletedAt || item.id === note.id).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
   const currentIndex = timeline.findIndex(item => item.id === note.id);
   const context = timeline.slice(Math.max(0, currentIndex - 2), currentIndex + 3);
   const membershipByTopic = new Map(topicMemberships.map(membership => [membership.topicId, membership]));
@@ -1132,16 +1097,12 @@ function NoteContext({ note, notes, materialLinks, topics, topicMemberships, onS
 
   return <aside className="context-rail">
     {joinedTopics.length > 0 && <section className="context-section"><h2>所属空间</h2>{joinedTopics.map(topic => <button key={topic.id} className="text-button" onClick={() => onOpenTopic(topic.id)}>{topic.name}{topic.archivedAt ? "（已归档）" : ""}</button>)}</section>}
-    {(sourceMaterials.length > 0 || derivedNotes.length > 0) && <details className="legacy-details"><summary>以往的归类与来源</summary>
-      {sourceMaterials.length > 0 && <section className="context-section"><h2>提炼自</h2>{sourceMaterials.map(item => <button className="related-note" key={item.id} onClick={() => onSelect(item.id)}>{item.title}{item.deletedAt && "（已在回收站）"}</button>)}</section>}
-      {derivedNotes.length > 0 && <section className="context-section"><h2>相关记录</h2>{derivedNotes.map(item => <button className="related-note" key={item.id} onClick={() => onSelect(item.id)}>{item.title}</button>)}</section>}
-    </details>}
-    {note.kind !== "material" && <section className="context-section" aria-label="续写关系">{(parentID || continuations.length > 0) && <h2>接着想</h2>}
+    <section className="context-section" aria-label="续写关系">{(parentID || continuations.length > 0) && <h2>接着想</h2>}
       {parentID && <div className="continuation-group"><h3>续写自</h3>{parent ? <button className="related-note" onClick={() => onSelect(parent.id)}><span>{parent.title}</span><time>{new Date(parent.createdAt).toLocaleString()}</time>{parent.deletedAt && <small>已在回收站</small>}</button> : <p className="context-copy">原记录暂不可用，关联仍保留。</p>}</div>}
       {continuations.length > 0 && <div className="continuation-group"><h3>后续续写{continuations.length > 0 && <span>{continuations.length}</span>}</h3>{continuations.length ? <div className="related-notes">{continuations.map(item => <button className="related-note" key={item.id} onClick={() => onSelect(item.id)}><span>{item.title}</span><time>{new Date(item.createdAt).toLocaleString()}</time></button>)}</div> : null}</div>}
       {!note.deletedAt && <button className="button button-secondary button-wide" onClick={onContinue}>继续写</button>}
-    </section>}
-    {note.kind !== "material" && <details className="context-section"><summary>当时的记录</summary><section aria-label="当时的记录"><div className="context-timeline">{context.map(item => <div className={`context-item ${item.id === note.id ? "current" : ""}`} key={item.id}><button aria-current={item.id === note.id ? "true" : undefined} onClick={() => item.id !== note.id && onSelect(item.id)}><time>{new Date(item.createdAt).toLocaleString()}</time><span>{item.title}</span></button></div>)}</div></section></details>}
+    </section>
+    <details className="context-section"><summary>当时的记录</summary><section aria-label="当时的记录"><div className="context-timeline">{context.map(item => <div className={`context-item ${item.id === note.id ? "current" : ""}`} key={item.id}><button aria-current={item.id === note.id ? "true" : undefined} onClick={() => item.id !== note.id && onSelect(item.id)}><time>{new Date(item.createdAt).toLocaleString()}</time><span>{item.title}</span></button></div>)}</div></section></details>
   </aside>;
 }
 

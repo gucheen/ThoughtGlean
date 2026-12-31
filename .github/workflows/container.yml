@@ -1,4 +1,4 @@
-name: Build and publish containers
+name: Build and publish container
 
 on:
   pull_request:
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: containers-${{ github.workflow }}-${{ github.ref }}
+  group: container-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -54,8 +54,8 @@ jobs:
           go test ./...
           go vet ./...
 
-  containers:
-    name: Build ${{ matrix.target }} image
+  container:
+    name: Build container image
     needs: verify
     runs-on: ubuntu-latest
     permissions:
@@ -63,14 +63,6 @@ jobs:
       packages: write
       attestations: write
       id-token: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: server
-            suffix: server
-          - target: web
-            suffix: web
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
@@ -79,7 +71,7 @@ jobs:
         id: names
         shell: bash
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}-${{ matrix.suffix }}"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             version="${GITHUB_REF_NAME#v}"
           else
@@ -117,15 +109,14 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          target: ${{ matrix.target }}
           platforms: linux/amd64
           push: ${{ github.event_name != 'pull_request' }}
           build-args: |
             THOUGHTGLEAN_VERSION=${{ steps.names.outputs.version }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.target }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.target }}
+          cache-from: type=gha,scope=thoughtglean
+          cache-to: type=gha,mode=max,scope=thoughtglean
 
       - name: Attest published image
         if: github.event_name != 'pull_request'

@@ -1,7 +1,6 @@
 package app
 
 import (
-	"archive/zip"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -9,12 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"mime"
 	"net/http"
 	"net/url"
-	"os"
-	"strconv"
+	"path"
 	"strings"
 	"time"
 
@@ -25,6 +24,7 @@ import (
 type App struct {
 	store          *store.Store
 	attachments    *attachments.Store
+	webUI          fs.FS
 	oidc           *oidcLogin
 	ownerToken     []byte
 	version        string
@@ -34,6 +34,11 @@ type App struct {
 
 func (a *App) SetAttachmentStore(attachmentStore *attachments.Store) {
 	a.attachments = attachmentStore
+}
+
+// SetWebUI configures the embedded static frontend served on non-API routes.
+func (a *App) SetWebUI(assets fs.FS) {
+	a.webUI = assets
 }
 
 // SetOwnerToken enables the single-owner authentication mode used by the
@@ -52,36 +57,90 @@ func New(noteStore *store.Store) *App {
 	mux.HandleFunc("GET /api/sync/snapshot", app.syncSnapshot)
 	mux.HandleFunc("POST /api/sync/apply", app.applyLocalSyncEvent)
 	mux.HandleFunc("POST /api/sync/attachments", app.applyLocalSyncAttachment)
-	mux.HandleFunc("GET /api/backup.json", app.downloadBackup)
-	mux.HandleFunc("GET /api/backup.zip", app.downloadFullBackup)
-	mux.HandleFunc("GET /api/export.md", app.downloadMarkdown)
-	mux.HandleFunc("POST /api/backups/validate", app.validateBackup)
-	mux.HandleFunc("POST /api/backups/restore", app.restoreBackup)
-	mux.HandleFunc("POST /api/backups/restore.zip", app.restoreFullBackup)
 	mux.HandleFunc("GET /api/auth/status", app.authStatus)
 	mux.HandleFunc("POST /api/auth/token", app.loginWithOwnerToken)
 	mux.HandleFunc("GET /api/auth/oidc/login", app.beginOIDCLogin)
 	mux.HandleFunc("GET /api/auth/oidc/callback", app.finishOIDCLogin)
 	mux.HandleFunc("POST /api/auth/logout", app.logout)
-	mux.HandleFunc("GET /api/notes", app.listNotes)
-	mux.HandleFunc("POST /api/notes", app.createNote)
-	mux.HandleFunc("GET /api/notes/{id}", app.getNote)
-	mux.HandleFunc("PATCH /api/notes/{id}", app.updateNote)
-	mux.HandleFunc("DELETE /api/notes/{id}", app.deleteNote)
-	mux.HandleFunc("POST /api/notes/{id}/restore", app.restoreNote)
-	mux.HandleFunc("GET /api/notes/{id}/context", app.noteContext)
-	mux.HandleFunc("GET /api/notes/{id}/source", app.getNoteSource)
-	mux.HandleFunc("PUT /api/notes/{id}/source", app.setNoteSource)
-	mux.HandleFunc("GET /api/notes/{id}/attachments", app.listAttachments)
-	mux.HandleFunc("POST /api/notes/{id}/attachments", app.uploadAttachment)
 	mux.HandleFunc("GET /api/attachments/{id}", app.serveAttachment)
-	mux.HandleFunc("DELETE /api/attachments/{id}", app.deleteAttachment)
+	mux.HandleFunc("/", app.serveWebUI)
 	app.handler = securityHeaders(app.sameOrigin(app.requireAuthentication(mux)))
 	return app
 }
 
 func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	a.handler.ServeHTTP(w, r)
+}
+
+func (a *App) serveWebUI(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/") || a.webUI == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	clean := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+	if clean == "" {
+		clean = "index.html"
+	}
+	if strings.HasPrefix(clean, ".") || strings.Contains(clean, "/.") {
+		http.NotFound(w, r)
+		return
+	}
+	if strings.HasPrefix(clean, "dist/") {
+		if !fileExists(a.webUI, clean) {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		serveFSFile(w, r, a.webUI, clean)
+		return
+	}
+	if clean == "sw.js" || clean == "manifest.webmanifest" {
+		if !fileExists(a.webUI, clean) {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-cache")
+		serveFSFile(w, r, a.webUI, clean)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-cache")
+	if fileExists(a.webUI, clean) {
+		serveFSFile(w, r, a.webUI, clean)
+		return
+	}
+	if !fileExists(a.webUI, "index.html") {
+		http.NotFound(w, r)
+		return
+	}
+	serveFSFile(w, r, a.webUI, "index.html")
+}
+
+func fileExists(assets fs.FS, name string) bool {
+	info, err := fs.Stat(assets, name)
+	return err == nil && !info.IsDir()
+}
+
+func serveFSFile(w http.ResponseWriter, r *http.Request, assets fs.FS, name string) {
+	file, err := assets.Open(name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer file.Close()
+	if seeker, ok := file.(io.ReadSeeker); ok {
+		http.ServeContent(w, r, name, time.Time{}, seeker)
+		return
+	}
+	data, err := io.ReadAll(file)
+	if err != nil {
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	http.ServeContent(w, r, name, time.Time{}, strings.NewReader(string(data)))
 }
 
 func (a *App) health(w http.ResponseWriter, _ *http.Request) {
@@ -107,8 +166,6 @@ func (a *App) syncSnapshot(w http.ResponseWriter, r *http.Request) {
 		"generatedAt":      backup.GeneratedAt,
 		"notes":            backup.Notes,
 		"sources":          backup.Sources,
-		"materialLinks":    backup.MaterialLinks,
-		"verifications":    backup.Verifications,
 		"topics":           backup.Topics,
 		"topicMemberships": backup.TopicMemberships,
 		"attachments":      items,
@@ -117,26 +174,23 @@ func (a *App) syncSnapshot(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) applyLocalSyncEvent(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Kind                string                 `json:"kind"`
-		Note                store.Note             `json:"note"`
-		NoteSyncID          string                 `json:"noteSyncId"`
-		AttachmentSyncID    string                 `json:"attachmentSyncId"`
-		AttachmentAltText   string                 `json:"altText"`
-		ContinuedFromSyncID string                 `json:"continuedFromSyncId"`
-		DerivedFromSyncID   string                 `json:"derivedFromSyncId"`
-		MaterialSyncID      string                 `json:"materialSyncId"`
-		Source              store.NoteSource       `json:"source"`
-		MaterialLink        store.NoteMaterialLink `json:"materialLink"`
-		Verification        store.NoteVerification `json:"verification"`
-		Topic               store.Topic            `json:"topic"`
-		TopicMembership     store.TopicMembership  `json:"membership"`
-		TopicSyncID         string                 `json:"topicSyncId"`
+		Kind                string                `json:"kind"`
+		Note                store.Note            `json:"note"`
+		NoteSyncID          string                `json:"noteSyncId"`
+		AttachmentSyncID    string                `json:"attachmentSyncId"`
+		AttachmentAltText   string                `json:"altText"`
+		ContinuedFromSyncID string                `json:"continuedFromSyncId"`
+		Source              store.NoteSource      `json:"source"`
+		Topic               store.Topic           `json:"topic"`
+		TopicMembership     store.TopicMembership `json:"membership"`
+		TopicSyncID         string                `json:"topicSyncId"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil {
 		writeAPIError(w, err)
 		return
 	}
-	if body.Kind == "source.upsert" {
+	switch body.Kind {
+	case "source.upsert":
 		note, err := a.store.GetNoteBySyncID(r.Context(), body.NoteSyncID)
 		if err != nil {
 			writeAPIError(w, err)
@@ -147,41 +201,19 @@ func (a *App) applyLocalSyncEvent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if body.Kind == "material-link.upsert" {
-		if _, err := a.store.ApplyRemoteMaterialLink(r.Context(), body.MaterialLink, body.NoteSyncID, body.MaterialSyncID); err != nil {
-			writeAPIError(w, err)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if body.Kind == "verification.upsert" {
-		if _, err := a.store.ApplyRemoteVerification(r.Context(), body.Verification, body.NoteSyncID); err != nil {
-			writeAPIError(w, err)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if body.Kind == "topic.upsert" {
+	case "topic.upsert":
 		if _, err := a.store.ApplyRemoteTopic(r.Context(), body.Topic); err != nil {
 			writeAPIError(w, err)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if body.Kind == "topic-membership.upsert" {
+	case "topic-membership.upsert":
 		if _, err := a.store.ApplyRemoteTopicMembership(r.Context(), body.TopicMembership, body.TopicSyncID, body.NoteSyncID); err != nil {
 			writeAPIError(w, err)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if body.Kind == "attachment.delete" {
+	case "attachment.delete":
 		attachment, err := a.store.GetAttachmentBySyncID(r.Context(), body.AttachmentSyncID)
 		if errors.Is(err, store.ErrNotFound) {
 			w.WriteHeader(http.StatusNoContent)
@@ -208,26 +240,22 @@ func (a *App) applyLocalSyncEvent(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if body.Kind == "attachment.update" {
+	case "attachment.update":
 		if err := a.store.UpdateAttachmentAltBySyncID(r.Context(), body.AttachmentSyncID, body.AttachmentAltText); err != nil {
 			writeAPIError(w, err)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if body.Kind != "note.upsert" {
+	case "note.upsert":
+		note, err := a.store.ApplyRemoteNote(r.Context(), body.Note, body.ContinuedFromSyncID)
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"note": note})
+	default:
 		writeAPIError(w, &clientError{Status: http.StatusBadRequest, Message: "unsupported sync event"})
-		return
 	}
-	note, err := a.store.ApplyRemoteNoteWithRelations(r.Context(), body.Note, body.ContinuedFromSyncID, body.DerivedFromSyncID)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"note": note})
 }
 
 func (a *App) applyLocalSyncAttachment(w http.ResponseWriter, r *http.Request) {
@@ -256,7 +284,15 @@ func (a *App) applyLocalSyncAttachment(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
-	item, err := a.store.AddAttachment(r.Context(), store.Attachment{SyncID: r.FormValue("syncId"), NoteID: note.ID, ContentHash: saved.Hash, OriginalName: header.Filename, AltText: r.FormValue("altText"), MIMEType: header.Header.Get("Content-Type"), ByteSize: saved.Size})
+	item, err := a.store.AddAttachment(r.Context(), store.Attachment{
+		SyncID:       r.FormValue("syncId"),
+		NoteID:       note.ID,
+		ContentHash:  saved.Hash,
+		OriginalName: header.Filename,
+		AltText:      r.FormValue("altText"),
+		MIMEType:     header.Header.Get("Content-Type"),
+		ByteSize:     saved.Size,
+	})
 	if err != nil {
 		// The identical content may already be present after a repeated pull.
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
@@ -348,444 +384,6 @@ func (a *App) logout(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (a *App) downloadBackup(w http.ResponseWriter, r *http.Request) {
-	backup, err := a.store.BackupData(r.Context())
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="thoughtglean-backup.json"`)
-	w.Header().Set("X-ThoughtGlean-Backup-SHA256", backup.Integrity.SHA256)
-	if err := json.NewEncoder(w).Encode(backup); err != nil {
-		log.Printf("write backup: %v", err)
-	}
-}
-
-func (a *App) downloadFullBackup(w http.ResponseWriter, r *http.Request) {
-	if a.attachments == nil {
-		writeAPIError(w, &clientError{Status: http.StatusServiceUnavailable, Message: "attachments are not configured"})
-		return
-	}
-	backup, err := a.store.FullBackupData(r.Context())
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", `attachment; filename="thoughtglean-backup.zip"`)
-	archive := zip.NewWriter(w)
-	defer archive.Close()
-	manifest, err := archive.Create("backup.json")
-	if err != nil {
-		return
-	}
-	if err := json.NewEncoder(manifest).Encode(backup); err != nil {
-		return
-	}
-	seen := make(map[string]bool)
-	for _, attachment := range backup.Attachments {
-		if seen[attachment.ContentHash] {
-			continue
-		}
-		seen[attachment.ContentHash] = true
-		file, err := a.attachments.Open(attachment.ContentHash)
-		if err != nil {
-			log.Printf("open backup attachment %s: %v", attachment.ContentHash, err)
-			return
-		}
-		entry, err := archive.Create("attachments/" + attachment.ContentHash)
-		if err == nil {
-			_, err = io.Copy(entry, file)
-		}
-		file.Close()
-		if err != nil {
-			log.Printf("write backup attachment %s: %v", attachment.ContentHash, err)
-			return
-		}
-	}
-}
-
-func (a *App) downloadMarkdown(w http.ResponseWriter, r *http.Request) {
-	contents, err := a.store.MarkdownExport(r.Context())
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="thoughtglean-export.md"`)
-	_, _ = w.Write(contents)
-}
-
-func (a *App) validateBackup(w http.ResponseWriter, r *http.Request) {
-	backup, err := decodeBackup(w, r)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, backupSummary(backup))
-}
-
-func (a *App) restoreBackup(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("X-ThoughtGlean-Confirm") != "replace" {
-		writeAPIError(w, &clientError{Status: http.StatusBadRequest, Message: "explicit restore confirmation is required"})
-		return
-	}
-	backup, err := decodeBackup(w, r)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	attachments, err := a.store.ListAllAttachments(r.Context())
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	if len(attachments) > 0 {
-		writeAPIError(w, &clientError{Status: http.StatusBadRequest, Message: "this library contains images; restore a complete ZIP backup instead"})
-		return
-	}
-	if err := a.store.RestoreBackup(r.Context(), backup); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, backupSummary(backup))
-}
-
-func (a *App) restoreFullBackup(w http.ResponseWriter, r *http.Request) {
-	if a.attachments == nil {
-		writeAPIError(w, &clientError{Status: http.StatusServiceUnavailable, Message: "attachments are not configured"})
-		return
-	}
-	if r.Header.Get("X-ThoughtGlean-Confirm") != "replace" {
-		writeAPIError(w, &clientError{Status: http.StatusBadRequest, Message: "explicit restore confirmation is required"})
-		return
-	}
-	if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != "application/zip" {
-		writeAPIError(w, &clientError{Status: http.StatusUnsupportedMediaType, Message: "Content-Type must be application/zip"})
-		return
-	}
-	temporary, err := os.CreateTemp("", "thoughtglean-restore-*.zip")
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	temporaryName := temporary.Name()
-	defer os.Remove(temporaryName)
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<30)
-	if _, err := io.Copy(temporary, r.Body); err != nil {
-		temporary.Close()
-		writeAPIError(w, &clientError{Status: http.StatusBadRequest, Message: "invalid or oversized ZIP backup"})
-		return
-	}
-	if err := temporary.Close(); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	archive, err := zip.OpenReader(temporaryName)
-	if err != nil {
-		writeAPIError(w, &clientError{Status: http.StatusBadRequest, Message: "invalid ZIP backup"})
-		return
-	}
-	defer archive.Close()
-	entries := make(map[string]*zip.File, len(archive.File))
-	for _, entry := range archive.File {
-		entries[entry.Name] = entry
-	}
-	manifest := entries["backup.json"]
-	if manifest == nil {
-		writeAPIError(w, &clientError{Status: http.StatusBadRequest, Message: "ZIP backup is missing backup.json"})
-		return
-	}
-	manifestReader, err := manifest.Open()
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	var backup store.Backup
-	err = json.NewDecoder(manifestReader).Decode(&backup)
-	manifestReader.Close()
-	if err != nil || store.VerifyBackup(backup) != nil {
-		writeAPIError(w, &clientError{Status: http.StatusBadRequest, Message: "ZIP backup integrity check failed"})
-		return
-	}
-	seen := make(map[string]bool)
-	for _, attachment := range backup.Attachments {
-		if seen[attachment.ContentHash] {
-			continue
-		}
-		seen[attachment.ContentHash] = true
-		entry := entries["attachments/"+attachment.ContentHash]
-		if entry == nil {
-			writeAPIError(w, &clientError{Status: http.StatusBadRequest, Message: "ZIP backup is missing an image"})
-			return
-		}
-		image, err := entry.Open()
-		if err != nil {
-			writeAPIError(w, err)
-			return
-		}
-		stored, saveErr := a.attachments.Save(image)
-		image.Close()
-		if saveErr != nil || stored.Hash != attachment.ContentHash {
-			writeAPIError(w, &clientError{Status: http.StatusBadRequest, Message: "ZIP backup image integrity check failed"})
-			return
-		}
-	}
-	if err := a.store.RestoreBackup(r.Context(), backup); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, backupSummary(backup))
-}
-
-func backupSummary(backup store.Backup) map[string]any {
-	trashed := 0
-	for _, note := range backup.Notes {
-		if note.DeletedAt != nil {
-			trashed++
-		}
-	}
-	return map[string]any{
-		"format": backup.Format, "version": backup.Version, "generatedAt": backup.GeneratedAt,
-		"notes": len(backup.Notes), "revisions": len(backup.Revisions), "trashedNotes": trashed,
-		"sha256": backup.Integrity.SHA256,
-	}
-}
-
-func (a *App) listNotes(w http.ResponseWriter, r *http.Request) {
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	notes, err := a.store.ListNotes(r.Context(), store.ListOptions{
-		Query: r.URL.Query().Get("q"),
-		View:  r.URL.Query().Get("view"),
-		Limit: limit,
-	})
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"notes": notes})
-}
-
-func (a *App) createNote(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		RequestID       string  `json:"requestId"`
-		Title           string  `json:"title"`
-		Content         string  `json:"content"`
-		Kind            string  `json:"kind"`
-		Starred         bool    `json:"starred"`
-		ContinuedFromID *string `json:"continuedFromId"`
-		DerivedFromID   *string `json:"derivedFromId"`
-	}
-	if err := decodeJSON(w, r, &body); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	if len(body.RequestID) > 128 || len(body.Title) > 500 {
-		writeAPIError(w, &clientError{Status: http.StatusBadRequest, Message: "request id or title is too long"})
-		return
-	}
-	note, duplicate, err := a.store.CreateNote(r.Context(), store.CreateNoteInput{
-		RequestID: body.RequestID, Title: body.Title, Content: body.Content, Kind: body.Kind,
-		Starred: body.Starred, ContinuedFromID: body.ContinuedFromID, DerivedFromID: body.DerivedFromID,
-	})
-	if err != nil {
-		var conflict *store.IdempotencyConflictError
-		if errors.As(err, &conflict) {
-			writeJSON(w, http.StatusConflict, map[string]any{
-				"code": "idempotency_conflict", "error": err.Error(), "currentNote": conflict.Current,
-			})
-			return
-		}
-		writeAPIError(w, err)
-		return
-	}
-	status := http.StatusCreated
-	if duplicate {
-		status = http.StatusOK
-	}
-	writeJSON(w, status, map[string]any{"note": note, "duplicate": duplicate})
-}
-
-func (a *App) getNote(w http.ResponseWriter, r *http.Request) {
-	id, ok := noteID(w, r)
-	if !ok {
-		return
-	}
-	note, err := a.store.GetNote(r.Context(), id)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"note": note})
-}
-
-func (a *App) updateNote(w http.ResponseWriter, r *http.Request) {
-	id, ok := noteID(w, r)
-	if !ok {
-		return
-	}
-	var body struct {
-		Title            *string `json:"title"`
-		Content          *string `json:"content"`
-		Kind             *string `json:"kind"`
-		Starred          *bool   `json:"starred"`
-		ExpectedRevision int     `json:"expectedRevision"`
-	}
-	if err := decodeJSON(w, r, &body); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	if body.Title == nil && body.Content == nil && body.Kind == nil && body.Starred == nil {
-		writeAPIError(w, &clientError{Status: http.StatusBadRequest, Message: "no changes supplied"})
-		return
-	}
-	if body.Title != nil && len(*body.Title) > 500 {
-		writeAPIError(w, &clientError{Status: http.StatusBadRequest, Message: "title is too long"})
-		return
-	}
-	note, err := a.store.UpdateNote(r.Context(), id, store.UpdateNoteInput{
-		Title: body.Title, Content: body.Content, Kind: body.Kind, Starred: body.Starred, ExpectedRevision: body.ExpectedRevision,
-	})
-	if err != nil {
-		var conflict *store.ConflictError
-		if errors.As(err, &conflict) {
-			writeJSON(w, http.StatusConflict, map[string]any{
-				"code": "revision_conflict", "error": err.Error(), "currentNote": conflict.Current,
-			})
-			return
-		}
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"note": note})
-}
-
-func (a *App) deleteNote(w http.ResponseWriter, r *http.Request) {
-	id, ok := noteID(w, r)
-	if !ok {
-		return
-	}
-	note, err := a.store.DeleteNote(r.Context(), id)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"note": note})
-}
-
-func (a *App) restoreNote(w http.ResponseWriter, r *http.Request) {
-	id, ok := noteID(w, r)
-	if !ok {
-		return
-	}
-	note, err := a.store.RestoreNote(r.Context(), id)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"note": note})
-}
-
-func (a *App) noteContext(w http.ResponseWriter, r *http.Request) {
-	id, ok := noteID(w, r)
-	if !ok {
-		return
-	}
-	count, _ := strconv.Atoi(r.URL.Query().Get("count"))
-	context, err := a.store.NoteContext(r.Context(), id, count)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, context)
-}
-
-func (a *App) getNoteSource(w http.ResponseWriter, r *http.Request) {
-	id, ok := noteID(w, r)
-	if !ok {
-		return
-	}
-	source, err := a.store.GetNoteSource(r.Context(), id)
-	if errors.Is(err, store.ErrNotFound) {
-		writeJSON(w, http.StatusOK, map[string]any{"source": nil})
-		return
-	}
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"source": source})
-}
-
-func (a *App) setNoteSource(w http.ResponseWriter, r *http.Request) {
-	id, ok := noteID(w, r)
-	if !ok {
-		return
-	}
-	var source store.NoteSource
-	if err := decodeJSON(w, r, &source); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	updated, err := a.store.SetNoteSource(r.Context(), id, source)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	if updated.NoteID == "" {
-		writeJSON(w, http.StatusOK, map[string]any{"source": nil})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"source": updated})
-}
-
-func (a *App) listAttachments(w http.ResponseWriter, r *http.Request) {
-	id, ok := noteID(w, r)
-	if !ok {
-		return
-	}
-	items, err := a.store.ListAttachments(r.Context(), id)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"attachments": items})
-}
-
-func (a *App) uploadAttachment(w http.ResponseWriter, r *http.Request) {
-	if a.attachments == nil {
-		writeAPIError(w, &clientError{Status: http.StatusServiceUnavailable, Message: "attachments are not configured"})
-		return
-	}
-	noteID, ok := noteID(w, r)
-	if !ok {
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, attachments.MaxImageSize+(1<<20))
-	if err := r.ParseMultipartForm(1 << 20); err != nil {
-		writeAPIError(w, &clientError{Status: http.StatusBadRequest, Message: "invalid or oversized image upload"})
-		return
-	}
-	file, header, err := r.FormFile("image")
-	if err != nil {
-		writeAPIError(w, &clientError{Status: http.StatusBadRequest, Message: "image file is required"})
-		return
-	}
-	defer file.Close()
-	stored, err := a.attachments.Save(file)
-	if err != nil {
-		writeAPIError(w, &clientError{Status: http.StatusBadRequest, Message: err.Error()})
-		return
-	}
-	item, err := a.store.AddAttachment(r.Context(), store.Attachment{NoteID: noteID, ContentHash: stored.Hash, OriginalName: header.Filename, MIMEType: stored.MIME, ByteSize: stored.Size})
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]any{"attachment": item})
-}
-
 func (a *App) serveAttachment(w http.ResponseWriter, r *http.Request) {
 	if a.attachments == nil {
 		http.NotFound(w, r)
@@ -812,45 +410,6 @@ func (a *App) serveAttachment(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, item.OriginalName, time.Time{}, file)
 }
 
-func (a *App) deleteAttachment(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if len(id) < 16 || len(id) > 128 {
-		writeAPIError(w, &clientError{Status: http.StatusBadRequest, Message: "invalid attachment id"})
-		return
-	}
-	attachment, err := a.store.GetAttachment(r.Context(), id)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	if err := a.store.DeleteAttachment(r.Context(), id); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	if a.attachments != nil {
-		count, err := a.store.AttachmentReferenceCount(r.Context(), attachment.ContentHash)
-		if err != nil {
-			writeAPIError(w, err)
-			return
-		}
-		if count == 0 {
-			if err := a.attachments.Delete(attachment.ContentHash); err != nil {
-				log.Printf("remove unreferenced attachment %s: %v", attachment.ContentHash, err)
-			}
-		}
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func noteID(w http.ResponseWriter, r *http.Request) (string, bool) {
-	id := r.PathValue("id")
-	if len(id) < 16 || len(id) > 128 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid note id"})
-		return "", false
-	}
-	return id, true
-}
-
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
@@ -866,27 +425,6 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 		return &clientError{Status: http.StatusBadRequest, Message: "invalid JSON: request body must contain exactly one JSON value"}
 	}
 	return nil
-}
-
-func decodeBackup(w http.ResponseWriter, r *http.Request) (store.Backup, error) {
-	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" {
-		return store.Backup{}, &clientError{Status: http.StatusUnsupportedMediaType, Message: "Content-Type must be application/json"}
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, 50<<20)
-	var backup store.Backup
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&backup); err != nil {
-		return store.Backup{}, &clientError{Status: http.StatusBadRequest, Message: fmt.Sprintf("invalid backup JSON: %v", err)}
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return store.Backup{}, &clientError{Status: http.StatusBadRequest, Message: "invalid backup JSON: request body must contain exactly one JSON value"}
-	}
-	if err := store.VerifyBackup(backup); err != nil {
-		return store.Backup{}, &clientError{Status: http.StatusBadRequest, Message: fmt.Sprintf("backup validation failed: %v", err)}
-	}
-	return backup, nil
 }
 
 type clientError struct {
@@ -962,7 +500,7 @@ func (a *App) sameOrigin(next http.Handler) http.Handler {
 
 func securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")

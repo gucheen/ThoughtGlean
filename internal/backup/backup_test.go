@@ -23,7 +23,14 @@ func TestAutomaticBackupRestoresInIsolationAndPrunes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	note, _, err := notes.CreateNote(context.Background(), store.CreateNoteInput{Title: "演练记录", Content: "完整正文"})
+	note, err := notes.ApplyRemoteNote(context.Background(), store.Note{
+		SyncID:    "backup-drill-note-0001",
+		Title:     "演练记录",
+		Content:   "完整正文",
+		Revision:  1,
+		CreatedAt: "2026-08-11T00:00:00Z",
+		UpdatedAt: "2026-08-11T00:00:00Z",
+	}, "")
 	if err != nil {
 		t.Fatal(err)
 	}

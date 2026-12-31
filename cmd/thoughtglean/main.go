@@ -17,6 +17,7 @@ import (
 	"thoughtglean/internal/attachments"
 	"thoughtglean/internal/backup"
 	"thoughtglean/internal/store"
+	"thoughtglean/internal/webui"
 )
 
 var version = "dev"
@@ -63,6 +64,7 @@ func main() {
 	}
 	application := app.New(noteStore)
 	application.SetAttachmentStore(attachmentStore)
+	application.SetWebUI(webui.Assets())
 	application.SetVersion(version)
 	ownerToken := os.Getenv("THOUGHTGLEAN_OWNER_TOKEN")
 	if ownerToken != "" && len(ownerToken) < 32 {

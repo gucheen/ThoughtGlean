@@ -1,6 +1,6 @@
 # 部署与维护
 
-首次启动步骤见 [README](../README.md#部署)。Compose 使用 GHCR 的 `thoughtglean-server` 和 `thoughtglean-web` 镜像，当前发布平台为 `linux/amd64`。
+首次启动步骤见 [README](../README.md#部署)。Compose 使用单一 GHCR 镜像 `ghcr.io/gucheen/thoughtglean`（前端静态资源已嵌入 Go 二进制），当前发布平台为 `linux/amd64`。
 
 ## 域名、HTTPS 与 OIDC
 
@@ -50,13 +50,13 @@ Issuer 填写身份服务发布的 issuer 地址，服务端会读取其 `/.well
 更新前先生成备份，再拉取镜像并重建容器：
 
 ```bash
-docker compose exec server /app/server-entrypoint.sh backup-now
+docker compose exec thoughtglean /app/server-entrypoint.sh backup-now
 docker compose pull
 docker compose up -d
 docker compose ps
 ```
 
-启动异常时用 `docker compose logs --tail=100 server web` 查看日志。`docker compose down` 停止服务并保留数据；`down -v` 会删除命名卷中的数据。
+启动异常时用 `docker compose logs --tail=100 thoughtglean` 查看日志。`docker compose down` 停止服务并保留数据；`down -v` 会删除命名卷中的数据。
 
 ## 自动备份与恢复演练
 
@@ -65,19 +65,18 @@ docker compose ps
 选择实际备份文件进行恢复演练：
 
 ```bash
-docker compose exec server /app/server-entrypoint.sh restore-drill /backups/thoughtglean-auto-YYYYMMDDTHHMMSS.NNNNNNNNNZ.zip
+docker compose exec thoughtglean /app/server-entrypoint.sh restore-drill /backups/thoughtglean-auto-YYYYMMDDTHHMMSS.NNNNNNNNNZ.zip
 ```
 
 退出码 `0` 表示校验及恢复比较通过。演练在临时目录进行，不会恢复或改写正式数据。网页 JSON 备份的恢复入口见[同步与数据管理](server-sync.md#备份与恢复)。
 
 ## 从源码构建镜像
 
-Compose 没有配置构建步骤。需要部署本地修改时，先在仓库目录构建两个目标，再启动：
+Compose 没有配置构建步骤。需要部署本地修改时，先在仓库目录构建镜像，再启动：
 
 ```bash
-docker build --target server -t ghcr.io/gucheen/thoughtglean-server:latest .
-docker build --target web -t ghcr.io/gucheen/thoughtglean-web:latest .
+docker build -t ghcr.io/gucheen/thoughtglean:latest .
 docker compose up -d --pull never
 ```
 
-服务端构建可用 `--build-arg THOUGHTGLEAN_VERSION=<版本号>` 指定显示版本。仓库工作流在 `main`、`v*` 标签推送或手动触发时发布镜像；固定版本可修改 `compose.yml` 中两个镜像的标签。
+构建时可用 `--build-arg THOUGHTGLEAN_VERSION=<版本号>` 指定显示版本。仓库工作流在 `main`、`v*` 标签推送或手动触发时发布镜像；固定版本可修改 `compose.yml` 中的镜像标签。

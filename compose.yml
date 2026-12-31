@@ -1,8 +1,8 @@
 name: thoughtglean
 
 services:
-  server:
-    image: ghcr.io/gucheen/thoughtglean-server:latest
+  thoughtglean:
+    image: ghcr.io/gucheen/thoughtglean:latest
     restart: unless-stopped
     environment:
       THOUGHTGLEAN_ADDR: :8080
@@ -16,22 +16,11 @@ services:
       THOUGHTGLEAN_OIDC_CLIENT_SECRET: ${THOUGHTGLEAN_OIDC_CLIENT_SECRET:-}
       THOUGHTGLEAN_OIDC_REDIRECT_URL: ${THOUGHTGLEAN_OIDC_REDIRECT_URL:-}
       THOUGHTGLEAN_OIDC_OWNER_SUBJECT: ${THOUGHTGLEAN_OIDC_OWNER_SUBJECT:-}
+    ports:
+      - "${THOUGHTGLEAN_HTTP_BIND:-127.0.0.1}:${THOUGHTGLEAN_HTTP_PORT:-8080}:8080"
     volumes:
       - ${THOUGHTGLEAN_DATA_PATH:-thoughtglean-data}:/data
       - ${THOUGHTGLEAN_BACKUP_PATH:-thoughtglean-backups}:/backups
-    expose:
-      - "8080"
-    security_opt:
-      - no-new-privileges:true
-
-  web:
-    image: ghcr.io/gucheen/thoughtglean-web:latest
-    restart: unless-stopped
-    depends_on:
-      server:
-        condition: service_healthy
-    ports:
-      - "${THOUGHTGLEAN_HTTP_BIND:-127.0.0.1}:${THOUGHTGLEAN_HTTP_PORT:-8080}:8080"
     security_opt:
       - no-new-privileges:true
 
